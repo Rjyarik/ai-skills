@@ -1,0 +1,25 @@
+{
+  "duration": 8.0,
+  "style": "costa",
+  "video": "assets/clip.mp4",
+  "foreground": "assets/fg.webm",
+  "voice": "assets/voice.wav",
+  "locale": "es-ES",
+  "brand": {"agent": "Ana López · Keller Williams", "phone": "+34 600 000 000"},
+  "captions": {"mode": "karaoke", "y": 0.80, "max_words": 3, "hide_during": ["hero_word", "cta"]},
+  "beats": [
+    {"type": "hero_word", "word": "Ruzafa", "start": 0.9, "end": 2.0, "sub": "Valencia"},
+    {"type": "photo_stack", "srcs": ["assets/p1.jpg", "assets/p2.jpg"], "captions": ["Terrace", "Living room"], "start": 2.0, "end": 3.1},
+    {"type": "specs", "items": ["3 bed", "2 bath", "120 m²"], "start": 3.1, "end": 4.4},
+    {"type": "price", "value": 485000, "currency": "€", "label": "Asking price", "start": 4.4, "end": 5.9},
+    {"type": "keyword", "text": "only", "anchor": "chest", "start": 4.2, "end": 4.9},
+    {"type": "cta", "message": "Hi! Is it still available?", "text": "Book a viewing", "start": 5.9, "end": 8.0}
+  ],
+  "camera": [
+    {"move": "push_in", "start": 0.0, "end": 1.6, "amount": 1.14},
+    {"move": "whip", "at": 2.0},
+    {"move": "pull_out", "start": 2.0, "end": 3.0, "amount": 1.06},
+    {"move": "punch", "at": 4.5, "amount": 1.2, "hold": 0.8},
+    {"move": "shake", "at": 4.52, "strength": "light", "duration": 0.3}
+  ]
+}
