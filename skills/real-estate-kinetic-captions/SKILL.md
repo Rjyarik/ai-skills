@@ -25,7 +25,7 @@ The scripts live in `scripts/` next to this file. If they are missing (for examp
 ## Requirements (once per machine)
 - Node.js 22+, FFmpeg, Chrome (HyperFrames renders with headless Chrome): `npx hyperframes --version`
 - Python 3.9+: `pip install faster-whisper "rembg[cpu]" opencv-python numpy pillow`
-- Works on macOS, Linux and Windows. First runs download the Whisper model and the person-segmentation model.
+- Runs on macOS and Linux. First runs download the Whisper model and the person-segmentation model.
 
 ## Pipeline
 Run from any folder; `P` is the project folder for this reel, `S` is this skill's `scripts/` folder.
