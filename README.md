@@ -33,6 +33,7 @@ Works with Claude Code and other agents that read skills. On claude.ai, download
 | --- | --- | --- |
 | `draw-architecture-building` | CGI: a pencil draws an object from a floor plan and its renders, the lines lift into structure and the finished building matches the renders | Developers, architects, real estate launches |
 | `real-estate-kinetic-captions` | A talking-head clip becomes a finished 9:16 reel on HyperFrames: word-timed captions, a giant location word behind the speaker, photo cards, price counter, spec chips, checklist, map pin, chat CTA, camera punches and shakes, sound effects, -14 LUFS | Agent and listing reels for Instagram, TikTok, Shorts |
+| `glass-text` | HyperFrames title of see-through gold glass letters that bend and tint the footage under them, with sliding reflections and a light sweep; colors, opacity and font are adjustable | Luxury titles, hotel, yacht and real estate videos, transparent overlays |
 
 `real-estate-kinetic-captions` ships Python scripts (transcription, person cutout, composition builder). It needs Node.js 22+, FFmpeg, Python 3.9+ and `pip install faster-whisper "rembg[cpu]" opencv-python numpy pillow`; see its `SKILL.md`.
 
