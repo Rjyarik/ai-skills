@@ -1,0 +1,1011 @@
+diff -ruN a/requirements-min.txt b/requirements-min.txt
+--- a/requirements-min.txt	1970-01-01 00:00:00.000000000 +0000
++++ b/requirements-min.txt	2026-12-14 12:18:15.220771898 +0000
+@@ -0,0 +1 @@
++mcp>=1.0.0,<2
+diff -ruN a/requirements.txt b/requirements.txt
+--- a/requirements.txt	2026-12-14 12:18:15.218411447 +0000
++++ b/requirements.txt	2026-12-14 12:18:15.220754139 +0000
+@@ -1,4 +1,4 @@
+-mcp>=1.0.0
++mcp>=1.0.0,<2
+ faster-whisper>=1.2.0
+ demucs>=4.0.0
+ rembg[cpu]>=2.0.50
+diff -ruN a/src/CursorBridge.py b/src/CursorBridge.py
+--- a/src/CursorBridge.py	2026-12-14 12:18:15.217740884 +0000
++++ b/src/CursorBridge.py	2026-12-14 12:18:15.220658930 +0000
+@@ -11,6 +11,9 @@
+ """
+ 
+ import json
++import os
++import secrets
++import stat
+ import sys
+ import traceback
+ from http.server import HTTPServer, BaseHTTPRequestHandler
+@@ -18,7 +21,43 @@
+ 
+ HOST = "127.0.0.1"
+ PORT = 9876
+-BRIDGE_VERSION = "2.0.0"
++BRIDGE_VERSION = "2.0.2-secure"
++
++# ---------------------------------------------------------------------------
++# Security: shared-secret token + browser/DNS-rebinding protection
++# ---------------------------------------------------------------------------
++TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".resolve_mcp_bridge")
++TOKEN_FILE = os.path.join(TOKEN_DIR, "token")
++TOKEN_HEADER = "X-Bridge-Token"
++ALLOWED_HOSTS = {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT}
++
++
++def _read_token():
++    try:
++        with open(TOKEN_FILE, "r") as f:
++            return f.read().strip() or None
++    except Exception:
++        return None
++
++
++def _write_new_token():
++    os.makedirs(TOKEN_DIR, exist_ok=True)
++    try:
++        os.chmod(TOKEN_DIR, stat.S_IRWXU)  # 0700
++    except Exception:
++        pass
++    token = secrets.token_hex(32)
++    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
++    with os.fdopen(fd, "w") as f:
++        f.write(token)
++    try:
++        os.chmod(TOKEN_FILE, stat.S_IRUSR | stat.S_IWUSR)  # 0600
++    except Exception:
++        pass
++    return token
++
++
++BRIDGE_TOKEN = None  # set at startup
+ 
+ # ---------------------------------------------------------------------------
+ # Resolve bootstrap — grab the object while Fusion globals are in scope
+@@ -66,11 +105,25 @@
+         return None
+ 
+ 
++def _alive(r):
++    try:
++        return bool(r) and callable(getattr(r, "GetProjectManager", None)) and r.GetProductName() is not None
++    except Exception:
++        return False
++
++
+ def _resolve():
+-    r = resolve_obj
+-    if not r:
+-        return None, {"error": "Not connected to Resolve"}
+-    return r, None
++    """Return a live Resolve object, re-acquiring it if the old handle went stale."""
++    global resolve_obj
++    if not _alive(resolve_obj):
++        print("[CursorBridge] Resolve handle went stale - reconnecting...")
++        resolve_obj = None
++        _init_resolve()
++        if _alive(resolve_obj):
++            print("[CursorBridge] Reconnected to Resolve.")
++    if not _alive(resolve_obj):
++        return None, {"error": "Lost connection to Resolve: re-run Workspace > Scripts > CursorBridge"}
++    return resolve_obj, None
+ 
+ 
+ def _project():
+@@ -2614,6 +2667,136 @@
+ # Route tables
+ # ---------------------------------------------------------------------------
+ 
++# ---------------------------------------------------------------------------
++# Motion extensions: retime quality + keyframed Fusion Transform (added 2026-12-12)
++# ---------------------------------------------------------------------------
++_RETIME_PROCESS = {"project": 0, "nearest": 1, "frame_blend": 2, "optical_flow": 3}
++_MOTION_EST = {"project": 0, "standard_faster": 1, "standard_better": 2, "enhanced_faster": 3,
++               "enhanced_better": 4, "speed_warp_better": 5, "speed_warp_faster": 6}
++
++
++def action_set_retime_quality(body):
++    _, _, tl, err = _timeline()
++    if err:
++        return err
++    tt = body.get("trackType", "video")
++    ti = int(body.get("trackIndex", 1))
++    items = safe(lambda: tl.GetItemListInTrack(tt, ti)) or []
++    if not items:
++        return {"error": "No clips on %s track %d" % (tt, ti)}
++    idx = body.get("clipIndices") or list(range(len(items)))
++    proc = str(body.get("process", "optical_flow")).lower()
++    est = str(body.get("motionEstimation", "enhanced_better")).lower()
++    if proc not in _RETIME_PROCESS:
++        return {"error": "process must be one of %s" % sorted(_RETIME_PROCESS)}
++    if est not in _MOTION_EST:
++        return {"error": "motionEstimation must be one of %s" % sorted(_MOTION_EST)}
++    results = []
++    for i in idx:
++        i = int(i)
++        if i < 0 or i >= len(items):
++            results.append({"clipIndex": i, "error": "out of range"})
++            continue
++        it = items[i]
++        if not safe(lambda: it.GetMediaPoolItem()):
++            results.append({"clipIndex": i, "clip": safe(lambda: it.GetName()), "skipped": "no media (transition/generator)"})
++            continue
++        r1 = bool(safe(lambda: it.SetProperty("RetimeProcess", _RETIME_PROCESS[proc])))
++        r2 = bool(safe(lambda: it.SetProperty("MotionEstimation", _MOTION_EST[est])))
++        results.append({"clipIndex": i, "clip": safe(lambda: it.GetName()),
++                        "retimeProcess": r1, "motionEstimation": r2,
++                        "readBack": {"RetimeProcess": safe(lambda: it.GetProperty("RetimeProcess")),
++                                     "MotionEstimation": safe(lambda: it.GetProperty("MotionEstimation"))}})
++    ok = all(r.get("retimeProcess") for r in results if "error" not in r and "skipped" not in r)
++    note = "Speed Warp needs DaVinci Resolve Studio." if est.startswith("speed_warp") else None
++    return {"success": ok, "results": results, "note": note}
++
++
++def _vals(d):
++    if not d:
++        return []
++    if isinstance(d, dict):
++        return [d[k] for k in sorted(d)]
++    return list(d)
++
++
++def action_fusion_animate_transform(body):
++    item, err = _clip_at(body)
++    if err:
++        return err
++    _, _, tl, err = _timeline()
++    if err:
++        return err
++    try:
++        fps = float(safe(lambda: tl.GetSetting("timelineFrameRate")) or 24)
++    except Exception:
++        fps = 24.0
++    size = body.get("size") or []
++    center = body.get("center") or []
++    angle = body.get("angle") or []
++    if not (size or center or angle):
++        return {"error": "give at least one of size / center / angle, e.g. size=[[0,1.0],[4,1.25]]"}
++
++    count = int(safe(lambda: item.GetFusionCompCount()) or 0)
++    comp = None
++    if count and not body.get("newComp"):
++        comp = safe(lambda: item.GetFusionCompByIndex(count))
++    if not comp:
++        comp = item.AddFusionComp()
++    if not comp:
++        return {"error": "Could not create or open a Fusion composition on this clip"}
++
++    attrs = safe(lambda: comp.GetAttrs()) or {}
++    start = int(attrs.get("COMPN_RenderStart", 0) or 0)
++    mi = (_vals(safe(lambda: comp.GetToolList(False, "MediaIn"))) or [None])[0]
++    mo = (_vals(safe(lambda: comp.GetToolList(False, "MediaOut"))) or [None])[0]
++    if not mo:
++        return {"error": "Fusion comp has no MediaOut node"}
++
++    comp.Lock()
++    comp.StartUndo("AI keyframed transform")
++    try:
++        tr = comp.AddTool("Transform", -32768, -32768)
++        # insert Transform right before MediaOut, keeping any existing chain
++        mo_in = mo.FindMainInput(1)
++        prev = safe(lambda: mo_in.GetConnectedOutput())
++        if prev:
++            tr.FindMainInput(1).ConnectTo(prev)
++        elif mi:
++            tr.FindMainInput(1).ConnectTo(mi.FindMainOutput(1))
++        mo_in.ConnectTo(tr.FindMainOutput(1))
++
++        def frame(sec):
++            return start + int(round(float(sec) * fps))
++
++        set_keys = {}
++        if size:
++            tr.AddModifier("Size", "BezierSpline")
++            for k in size:
++                tr.SetInput("Size", float(k[1]), frame(k[0]))
++            set_keys["Size"] = [frame(k[0]) for k in size]
++        if angle:
++            tr.AddModifier("Angle", "BezierSpline")
++            for k in angle:
++                tr.SetInput("Angle", float(k[1]), frame(k[0]))
++            set_keys["Angle"] = [frame(k[0]) for k in angle]
++        if center:
++            tr.AddModifier("Center", "XYPath")
++            for k in center:
++                tr.SetInput("Center", {1: float(k[1]), 2: float(k[2]), 3: 0.0}, frame(k[0]))
++            set_keys["Center"] = [frame(k[0]) for k in center]
++    finally:
++        comp.EndUndo(True)
++        comp.Unlock()
++
++    # read back to prove the keys took
++    check = {}
++    for name, frames in set_keys.items():
++        check[name] = [{"frame": f, "value": safe(lambda f=f: tr.GetInput(name, f))} for f in (frames[0], frames[-1])]
++    return {"success": True, "clip": safe(lambda: item.GetName()), "fps": fps, "compStartFrame": start,
++            "transformTool": safe(lambda: tr.Name), "keys": set_keys, "readBack": check}
++
++
+ GET_ROUTES = {
+     "/status":                  lambda qs: gather_status(),
+     "/project":                 lambda qs: gather_project(),
+@@ -2659,6 +2842,8 @@
+ 
+ POST_ROUTES = {
+     "/bridge/shutdown":             action_shutdown,
++    "/clips/retime-quality":        action_set_retime_quality,
++    "/clip/fusion/animate-transform": action_fusion_animate_transform,
+     "/page":                        action_open_page,
+     "/playhead":                    action_set_timecode,
+     # markers
+@@ -2820,7 +3005,6 @@
+         self.send_response(200)
+         self.send_header("Content-Type", "application/json")
+         self.send_header("Content-Length", str(len(body)))
+-        self.send_header("Access-Control-Allow-Origin", "*")
+         self.end_headers()
+         self.wfile.write(body)
+ 
+@@ -2832,7 +3016,25 @@
+         self.end_headers()
+         self.wfile.write(body)
+ 
++    def _authorized(self):
++        # 1) Browsers always send Origin on cross-site fetch/POST: refuse them.
++        if self.headers.get("Origin") is not None:
++            self._error(403, "Forbidden: browser requests are not allowed")
++            return False
++        # 2) DNS-rebinding guard: Host must be the loopback address.
++        if (self.headers.get("Host") or "").lower() not in ALLOWED_HOSTS:
++            self._error(403, "Forbidden: bad Host header")
++            return False
++        # 3) Shared secret (custom header also forces a CORS preflight we never grant).
++        sent = self.headers.get(TOKEN_HEADER) or ""
++        if not BRIDGE_TOKEN or not secrets.compare_digest(sent, BRIDGE_TOKEN):
++            self._error(401, "Unauthorized: missing or wrong %s" % TOKEN_HEADER)
++            return False
++        return True
++
+     def do_GET(self):
++        if not self._authorized():
++            return
+         parsed = urlparse(self.path)
+         path = parsed.path.rstrip("/")
+         qs = parse_qs(parsed.query)
+@@ -2846,6 +3048,8 @@
+             self._error(404, "Unknown GET endpoint: %s" % path)
+ 
+     def do_POST(self):
++        if not self._authorized():
++            return
+         parsed = urlparse(self.path)
+         path = parsed.path.rstrip("/")
+         content_len = int(self.headers.get("Content-Length", 0))
+@@ -2865,11 +3069,8 @@
+             self._error(404, "Unknown POST endpoint: %s" % path)
+ 
+     def do_OPTIONS(self):
+-        self.send_response(204)
+-        self.send_header("Access-Control-Allow-Origin", "*")
+-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+-        self.end_headers()
++        # No CORS: refuse every preflight so no web page can reach the bridge.
++        self._error(403, "Forbidden: CORS is disabled")
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -2878,10 +3079,11 @@
+ import time
+ try:
+     import urllib.request
++    _old = _read_token() or ""
+     req = urllib.request.Request(
+         "http://%s:%d/bridge/shutdown" % (HOST, PORT),
+         data=b"{}",
+-        headers={"Content-Type": "application/json"},
++        headers={"Content-Type": "application/json", TOKEN_HEADER: _old},
+         method="POST",
+     )
+     urllib.request.urlopen(req, timeout=2)
+@@ -2890,6 +3092,8 @@
+ except Exception:
+     pass
+ 
++BRIDGE_TOKEN = _write_new_token()
++print("[CursorBridge] Auth token written to %s (0600)" % TOKEN_FILE)
+ print("[CursorBridge] Starting HTTP server on http://%s:%d ..." % (HOST, PORT))
+ server = None
+ try:
+diff -ruN a/src/motion_tools.py b/src/motion_tools.py
+--- a/src/motion_tools.py	1970-01-01 00:00:00.000000000 +0000
++++ b/src/motion_tools.py	2026-12-14 12:18:15.220724364 +0000
+@@ -0,0 +1,458 @@
++"""
++motion_tools.py - helpers for speed ramps, transitions and keyframes in DaVinci Resolve Free.
++
++Resolve's scripting API has no calls for clip speed, keyframes or transitions, so:
++  * speed / speed ramps / cross dissolves / (optional) transform keyframes  -> FCPXML timeline file,
++    imported with MediaPool.ImportTimelineFromFile()
++  * keyframed Transform (zoom / pan / rotate)                               -> Fusion comp on the clip
++    (live via the bridge, or a .comp file as fallback)
++
++Pure Python, no third-party imports, so it can be unit-tested without Resolve.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import shutil
++import subprocess
++from fractions import Fraction
++from typing import Any, Dict, List, Optional, Sequence, Tuple
++from urllib.parse import quote
++from xml.sax.saxutils import escape, quoteattr
++
++# Final Cut Pro's built-in Cross Dissolve. Resolve maps imported dissolves to its own Cross Dissolve.
++CROSS_DISSOLVE_UID = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"
++
++FRAME_DURATIONS = {
++    23.976: Fraction(1001, 24000), 24: Fraction(1, 24), 25: Fraction(1, 25),
++    29.97: Fraction(1001, 30000), 30: Fraction(1, 30), 50: Fraction(1, 50),
++    59.94: Fraction(1001, 60000), 60: Fraction(1, 60),
++}
++
++
++# ---------------------------------------------------------------------------
++# time helpers
++# ---------------------------------------------------------------------------
++
++def frame_duration(fps: float) -> Fraction:
++    for k, v in FRAME_DURATIONS.items():
++        if abs(k - fps) < 0.01:
++            return v
++    return Fraction(1, int(round(fps)))
++
++
++def t_str(frames: int, fd: Fraction) -> str:
++    """Rational FCPXML time for a whole number of frames."""
++    v = fd * frames
++    if v == 0:
++        return "0s"
++    if v.denominator == 1:
++        return "%ds" % v.numerator
++    return "%d/%ds" % (v.numerator, v.denominator)
++
++
++def sec_to_frames(sec: float, fd: Fraction) -> int:
++    return int(round(Fraction(sec).limit_denominator(1000000) / fd))
++
++
++# ---------------------------------------------------------------------------
++# speed profiles
++# ---------------------------------------------------------------------------
++
++def normalize_ramp(ramp: Sequence[Sequence[float]]) -> List[Tuple[float, float]]:
++    """ramp = [[t_out_sec, speed], ...] with speed as a factor (0.6 = 60 %). Sorted, starts at 0."""
++    pts = sorted((float(t), float(s)) for t, s in ramp)
++    if not pts:
++        raise ValueError("speed_ramp is empty")
++    if pts[0][0] > 0:
++        pts.insert(0, (0.0, pts[0][1]))
++    for t, s in pts:
++        if s <= 0:
++            raise ValueError("speeds must be > 0 (got %s at %ss)" % (s, t))
++    if len(pts) < 2:
++        raise ValueError("speed_ramp needs at least two points: [[0, s0], [T, s1]] (T = clip length on timeline)")
++    return pts
++
++
++def source_time_at(pts: List[Tuple[float, float]], t: float) -> float:
++    """Source seconds consumed after t seconds of timeline, speed linear between points."""
++    acc = 0.0
++    for (t0, s0), (t1, s1) in zip(pts, pts[1:]):
++        if t <= t0:
++            break
++        seg_end = min(t, t1)
++        # speed at seg_end (linear interpolation)
++        s_end = s0 + (s1 - s0) * (seg_end - t0) / (t1 - t0) if t1 > t0 else s1
++        acc += (seg_end - t0) * (s0 + s_end) / 2.0
++        if t <= t1:
++            break
++    return acc
++
++
++def ramp_time_points(pts: List[Tuple[float, float]], samples_per_sec: int = 4) -> List[Tuple[float, float]]:
++    """(timeline_sec, source_sec) pairs: every control point plus extra samples so curves stay smooth."""
++    total = pts[-1][0]
++    ts = {round(t, 6) for t, _ in pts}
++    n = max(2, int(total * samples_per_sec))
++    for i in range(n + 1):
++        ts.add(round(total * i / n, 6))
++    return [(t, source_time_at(pts, t)) for t in sorted(ts)]
++
++
++# ---------------------------------------------------------------------------
++# media probing
++# ---------------------------------------------------------------------------
++
++def probe_duration(path: str) -> Optional[float]:
++    ffprobe = shutil.which("ffprobe")
++    if not ffprobe:
++        return None
++    try:
++        out = subprocess.run(
++            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", path],
++            capture_output=True, text=True, timeout=30,
++        )
++        return float(json.loads(out.stdout)["format"]["duration"])
++    except Exception:
++        return None
++
++
++def file_url(path: str) -> str:
++    p = os.path.abspath(path).replace("\\", "/")
++    if not p.startswith("/"):
++        p = "/" + p  # Windows drive letter: file:///C:/...
++    return "file://" + quote(p, safe="/:")
++
++
++# ---------------------------------------------------------------------------
++# FCPXML builder
++# ---------------------------------------------------------------------------
++
++def _kf_param(name: str, keys: List[Tuple[int, str]], fd: Fraction) -> str:
++    kfs = "".join('<keyframe time="%s" value="%s"/>' % (t_str(f, fd), v) for f, v in keys)
++    return '<param name="%s"><keyframeAnimation>%s</keyframeAnimation></param>' % (name, kfs)
++
++
++def build_fcpxml(
++    clips: List[Dict[str, Any]],
++    timeline_name: str = "Timeline AI",
++    fps: float = 24,
++    width: int = 1920,
++    height: int = 1080,
++    frame_sampling: str = "optical-flow",
++) -> Tuple[str, Dict[str, Any]]:
++    """
++    clips: list of dicts, in timeline order:
++      path            absolute path to the media file (required)
++      name            clip name (default: file name)
++      source_in       seconds into the media where the clip starts (default 0)
++      --- one of ---
++      speed           constant speed factor, e.g. 0.6 = 60 %, 3.0 = 300 % (default 1.0)
++                      + source_duration (seconds of media used) or duration (seconds on timeline)
++      speed_ramp      [[t_sec_on_timeline, speed], ...]; last t = clip length on timeline.
++                      Speed changes linearly between points; e.g. [[0,0.6],[1,0.6],[2,3],[3,3],[4,0.5]]
++      ---
++      transition_in   seconds of Cross Dissolve from the previous clip (needs media handles)
++      transform       optional FCPXML-native keyframes (seconds on the clip's timeline span):
++                      {"scale": [[t, s], ...], "rotation": [[t, deg], ...]}
++    Returns (xml_text, report).
++    """
++    if not clips:
++        raise ValueError("clips is empty")
++    fd = frame_duration(fps)
++    fmt_name = "FFVideoFormat%dp%s" % (height, str(fps).rstrip("0").rstrip(".").replace(".", ""))
++    resources = ['<format id="r0" name=%s frameDuration="%s" width="%d" height="%d"/>'
++                 % (quoteattr(fmt_name), t_str(1, fd), width, height)]
++    uses_transition = any(float(c.get("transition_in", 0) or 0) > 0 for c in clips[1:])
++    if uses_transition:
++        resources.append('<effect id="rX" name="Cross Dissolve" uid="%s"/>' % CROSS_DISSOLVE_UID)
++
++    spine: List[str] = []
++    report: Dict[str, Any] = {"clips": [], "warnings": []}
++    offset = 0  # frames on the timeline
++    asset_ids: Dict[str, str] = {}
++
++    for i, c in enumerate(clips):
++        path = c.get("path")
++        if not path:
++            raise ValueError("clip %d: path is required" % i)
++        name = c.get("name") or os.path.splitext(os.path.basename(path))[0]
++        src_in = float(c.get("source_in", 0) or 0)
++        media_dur = c.get("media_duration") or probe_duration(path)
++
++        # ---- timing ----
++        ramp = c.get("speed_ramp")
++        if ramp:
++            pts = normalize_ramp(ramp)
++            out_sec = pts[-1][0]
++            tpairs = ramp_time_points(pts)
++            used_src = tpairs[-1][1]
++            speed_desc = "ramp " + " -> ".join("%g%%" % (s * 100) for _, s in pts)
++        else:
++            speed = float(c.get("speed", 1.0) or 1.0)
++            if speed <= 0:
++                raise ValueError("clip %d: speed must be > 0" % i)
++            if c.get("duration"):
++                out_sec = float(c["duration"])
++                used_src = out_sec * speed
++            elif c.get("source_duration"):
++                used_src = float(c["source_duration"])
++                out_sec = used_src / speed
++            elif media_dur:
++                used_src = media_dur - src_in
++                out_sec = used_src / speed
++            else:
++                raise ValueError("clip %d: give duration or source_duration (ffprobe not found)" % i)
++            tpairs = [(0.0, 0.0), (out_sec, used_src)] if abs(speed - 1.0) > 1e-6 else None
++            speed_desc = "%g%%" % (speed * 100)
++
++        out_frames = max(1, sec_to_frames(out_sec, fd))
++        if media_dur is not None and src_in + used_src > media_dur + 1e-3:
++            report["warnings"].append(
++                "%s: needs %.2fs of media from %.2fs but file has %.2fs - lower the speed or shorten the clip"
++                % (name, used_src, src_in, media_dur))
++        asset_len = media_dur if media_dur else src_in + used_src + 2.0
++
++        # ---- asset ----
++        if path not in asset_ids:
++            aid = "a%d" % (len(asset_ids) + 1)
++            asset_ids[path] = aid
++            resources.append(
++                '<asset id="%s" name=%s start="0s" duration="%s" hasVideo="1" format="r0" videoSources="1">'
++                '<media-rep kind="original-media" src=%s/></asset>'
++                % (aid, quoteattr(name), t_str(sec_to_frames(asset_len, fd), fd), quoteattr(file_url(path))))
++        aid = asset_ids[path]
++
++        # ---- transition from previous clip (centred on the cut) ----
++        tr_sec = float(c.get("transition_in", 0) or 0)
++        if i > 0 and tr_sec > 0:
++            tr_f = max(2, sec_to_frames(tr_sec, fd))
++            spine.append(
++                '<transition name="Cross Dissolve" offset="%s" duration="%s">'
++                '<filter-video ref="rX" name="Cross Dissolve"/></transition>'
++                % (t_str(offset - tr_f // 2, fd), t_str(tr_f, fd)))
++            if src_in < tr_sec / 2:
++                report["warnings"].append(
++                    "%s: transition needs %.2fs of handle before source_in=%.2fs" % (name, tr_sec / 2, src_in))
++
++        # ---- clip ----
++        inner = []
++        if tpairs:
++            # FCPXML semantics (verified in Resolve 21.0.4): the timeMap maps the clip's LOCAL time to source
++            # time starting from local 0, and `start` is a LOCAL time. To begin at source_in we prepend a lead-in
++            # segment at the ramp's first speed that reaches source_in exactly at local time `lead`, then start there.
++            first_speed = tpairs[1][1] / tpairs[1][0] if tpairs[1][0] > 0 else 1.0
++            if ramp:
++                first_speed = pts[0][1]
++            lead = sec_to_frames(src_in / first_speed, fd) if src_in > 0 else 0
++            src_in_f = sec_to_frames(src_in, fd)
++            fpairs: Dict[int, int] = {}
++            if lead:
++                fpairs[0] = 0
++            for t, s_ in tpairs:  # one timept per timeline frame, strictly increasing
++                fpairs[lead + sec_to_frames(t, fd)] = src_in_f + sec_to_frames(s_, fd)
++            pts_xml = "".join(
++                '<timept time="%s" value="%s" interp="smooth2"/>' % (t_str(tf_, fd), t_str(vf_, fd))
++                for tf_, vf_ in sorted(fpairs.items()))
++            inner.append('<timeMap frameSampling=%s>%s</timeMap>' % (quoteattr(frame_sampling), pts_xml))
++            local_start = lead
++        else:
++            local_start = sec_to_frames(src_in, fd)
++
++        tf = c.get("transform") or {}
++        if tf:
++            params = []
++            if tf.get("scale"):
++                params.append(_kf_param("scale", [
++                    (local_start + sec_to_frames(t, fd), "%g %g" % (v, v)) for t, v in tf["scale"]], fd))
++            if tf.get("rotation"):
++                params.append(_kf_param("rotation", [
++                    (local_start + sec_to_frames(t, fd), "%g" % v) for t, v in tf["rotation"]], fd))
++            if params:
++                inner.append('<adjust-transform>%s</adjust-transform>' % "".join(params))
++
++        spine.append(
++            '<asset-clip ref="%s" offset="%s" name=%s start="%s" duration="%s" format="r0" tcFormat="NDF">%s</asset-clip>'
++            % (aid, t_str(offset, fd), quoteattr(name), t_str(local_start, fd), t_str(out_frames, fd), "".join(inner)))
++
++        report["clips"].append({
++            "name": name, "timeline_start_sec": round(float(offset * fd), 3),
++            "timeline_duration_sec": round(float(out_frames * fd), 3),
++            "source_in_sec": round(src_in, 3), "source_used_sec": round(used_src, 3), "speed": speed_desc,
++        })
++        offset += out_frames
++
++    xml = (
++        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n'
++        '<fcpxml version="1.10">\n<resources>\n%s\n</resources>\n'
++        '<library><event name=%s><project name=%s>'
++        '<sequence format="r0" duration="%s" tcStart="0s" tcFormat="NDF"><spine>\n%s\n</spine></sequence>'
++        '</project></event></library>\n</fcpxml>\n'
++        % ("\n".join(resources), quoteattr(timeline_name), quoteattr(timeline_name),
++           t_str(offset, fd), "\n".join(spine)))
++    report["timeline_duration_sec"] = round(float(offset * fd), 3)
++    report["fps"] = fps
++    return xml, report
++
++
++# ---------------------------------------------------------------------------
++# Fusion .comp fallback (MediaIn -> Transform -> MediaOut with keyframes)
++# ---------------------------------------------------------------------------
++
++def _spline(name: str, keys: List[Tuple[int, float]], linear: bool = False) -> str:
++    keys = sorted(keys)
++    parts = []
++    for idx, (f, v) in enumerate(keys):
++        h = []
++        if idx > 0 and not linear:
++            pf = keys[idx - 1][0]
++            h.append("LH = { %g, %g }" % (f - (f - pf) / 3.0, v))
++        if idx < len(keys) - 1 and not linear:
++            nf = keys[idx + 1][0]
++            h.append("RH = { %g, %g }" % (f + (nf - f) / 3.0, v))
++        flags = ", Flags = { Linear = true }" if linear else ""
++        parts.append("[%d] = { %g%s%s }" % (f, v, (", " + ", ".join(h)) if h else "", flags))
++    return "\t\t%s = BezierSpline {\n\t\t\tSplineColor = { Red = 225, Green = 255, Blue = 0 },\n" \
++           "\t\t\tKeyFrames = {\n\t\t\t\t%s\n\t\t\t}\n\t\t},\n" % (name, ",\n\t\t\t\t".join(parts))
++
++
++def build_fusion_transform_comp(
++    duration_frames: int,
++    size: Optional[List[Tuple[int, float]]] = None,
++    center: Optional[List[Tuple[int, float, float]]] = None,
++    angle: Optional[List[Tuple[int, float]]] = None,
++    linear: bool = False,
++) -> str:
++    """Fusion comp text: MediaIn1 -> Transform1 (keyframed) -> MediaOut1. Frames are comp frames."""
++    inputs, extra = [], []
++    if size:
++        inputs.append('Size = Input { SourceOp = "Transform1Size", Source = "Value", },')
++        extra.append(_spline("Transform1Size", [(int(f), float(v)) for f, v in size], linear))
++    if angle:
++        inputs.append('Angle = Input { SourceOp = "Transform1Angle", Source = "Value", },')
++        extra.append(_spline("Transform1Angle", [(int(f), float(v)) for f, v in angle], linear))
++    if center:
++        inputs.append('Center = Input { SourceOp = "XYPath1", Source = "Value", },')
++        extra.append(
++            '\t\tXYPath1 = XYPath {\n\t\t\tShowKeyPoints = false,\n\t\t\tDrawMode = "ModifyOnly",\n'
++            '\t\t\tInputs = {\n\t\t\t\tX = Input { SourceOp = "XYPath1X", Source = "Value", },\n'
++            '\t\t\t\tY = Input { SourceOp = "XYPath1Y", Source = "Value", },\n\t\t\t},\n\t\t},\n')
++        extra.append(_spline("XYPath1X", [(int(f), float(x)) for f, x, _ in center], linear))
++        extra.append(_spline("XYPath1Y", [(int(f), float(y)) for f, _, y in center], linear))
++    last = max(0, int(duration_frames) - 1)
++    return (
++        "Composition {\n\tCurrentTime = 0,\n\tRenderRange = { 0, %d },\n\tGlobalRange = { 0, %d },\n"
++        "\tTools = ordered() {\n"
++        "\t\tMediaIn1 = MediaIn {\n\t\t\tViewInfo = OperatorInfo { Pos = { 0, 0 } },\n\t\t},\n"
++        "\t\tTransform1 = Transform {\n\t\t\tInputs = {\n\t\t\t\t%s\n"
++        "\t\t\t\tInput = Input { SourceOp = \"MediaIn1\", Source = \"Output\", },\n\t\t\t},\n"
++        "\t\t\tViewInfo = OperatorInfo { Pos = { 110, 0 } },\n\t\t},\n"
++        "%s"
++        "\t\tMediaOut1 = MediaOut {\n\t\t\tInputs = {\n"
++        "\t\t\t\tIndex = Input { Value = \"0\", },\n"
++        "\t\t\t\tInput = Input { SourceOp = \"Transform1\", Source = \"Output\", },\n\t\t\t},\n"
++        "\t\t\tViewInfo = OperatorInfo { Pos = { 220, 0 } },\n\t\t},\n"
++        "\t},\n}\n"
++        % (last, last, "\n\t\t\t\t".join(inputs), "".join(extra)))
++
++
++# Resolve TimelineItem.SetProperty enums (Resolve scripting README)
++RETIME_PROCESS = {"project": 0, "nearest": 1, "frame_blend": 2, "optical_flow": 3}
++MOTION_ESTIMATION = {
++    "project": 0, "standard_faster": 1, "standard_better": 2, "enhanced_faster": 3,
++    "enhanced_better": 4, "speed_warp_better": 5, "speed_warp_faster": 6,  # speed warp = Studio only
++}
++
++
++# ---------------------------------------------------------------------------
++# Keyframes by editing an exported Resolve comp (verified in Resolve 21.0.4: live Fusion-API edits are kept but
++# not rendered; an imported comp renders). Comp frames are SOURCE frames of the clip (RenderRange), not timeline frames.
++# ---------------------------------------------------------------------------
++import re as _re
++
++
++def _spline_block(name: str, keys: List[Tuple[float, float]], linear: bool, color: str) -> str:
++    keys = sorted(keys)
++    parts = []
++    for i, (f, v) in enumerate(keys):
++        h = []
++        if not linear and i > 0:
++            pf = keys[i - 1][0]
++            h.append("LH = { %.4f, %.6g }" % (f - (f - pf) / 3.0, v))
++        if not linear and i < len(keys) - 1:
++            nf = keys[i + 1][0]
++            h.append("RH = { %.4f, %.6g }" % (f + (nf - f) / 3.0, v))
++        flags = ", Flags = { Linear = true }" if linear else ""
++        parts.append("[%.4f] = { %.6g%s%s }" % (f, v, (", " + ", ".join(h)) if h else "", flags))
++    return ("\t\t%s = BezierSpline {\n\t\t\tSplineColor = { %s },\n\t\t\tNameSet = true,\n"
++            "\t\t\tKeyFrames = {\n\t\t\t\t%s\n\t\t\t}\n\t\t},\n" % (name, color, ",\n\t\t\t\t".join(parts)))
++
++
++def inject_transform(
++    comp_text: str,
++    clip_timeline_frames: int,
++    size: Optional[List[List[float]]] = None,
++    center: Optional[List[List[float]]] = None,
++    angle: Optional[List[List[float]]] = None,
++    fps: float = 24,
++    linear: bool = False,
++    head_frames: int = 0,
++    tail_frames: int = 0,
++) -> Tuple[str, Dict[str, Any]]:
++    """Insert a keyframed Transform in front of MediaOut1 of an exported Resolve comp.
++    head_frames / tail_frames: timeline frames of transition handles that Resolve includes in the comp range
++    before / after the visible clip (e.g. the half of a Cross Dissolve that overlaps the clip's start).
++    Key times are seconds on the clip's timeline span; they are mapped proportionally onto the comp's
++    RenderRange (exact for constant speed, close for speed ramps). Ease in/out unless linear=True."""
++    m = _re.search(r"RenderRange\s*=\s*\{\s*(-?\d+)\s*,\s*(-?\d+)\s*\}", comp_text)
++    if not m:
++        raise ValueError("RenderRange not found in comp")
++    a, b = int(m.group(1)), int(m.group(2))
++    span = max(1, clip_timeline_frames)
++    comp_len = b - a + 1
++    scale = comp_len / float(span + max(0, head_frames) + max(0, tail_frames))
++
++    def cf(t_sec: float) -> float:
++        return a + (max(0, head_frames) + float(t_sec) * fps) * scale
++
++    mo = _re.search(r"\n(\t*)MediaOut1\s*=\s*\w+\s*\{", comp_text)
++    if not mo:
++        raise ValueError("MediaOut1 not found in comp")
++    feed = _re.compile(r'(Input\s*=\s*Input\s*\{\s*SourceOp\s*=\s*")([^"]+)(",\s*Source\s*=\s*")([^"]+)(")', _re.S)
++    fm = feed.search(comp_text, mo.end())
++    if not fm:
++        raise ValueError("MediaOut1 input connection not found")
++    src_op, src_out = fm.group(2), fm.group(4)
++
++    n = 1
++    while "AIMotion%d = " % n in comp_text:
++        n += 1
++    name = "AIMotion%d" % n
++    inputs, extra = [], []
++    if size:
++        inputs.append('Size = Input { SourceOp = "%sSize", Source = "Value", },' % name)
++        extra.append(_spline_block(name + "Size", [(cf(k[0]), float(k[1])) for k in size], linear, "Red = 225, Green = 0, Blue = 225"))
++    if angle:
++        inputs.append('Angle = Input { SourceOp = "%sAngle", Source = "Value", },' % name)
++        extra.append(_spline_block(name + "Angle", [(cf(k[0]), float(k[1])) for k in angle], linear, "Red = 255, Green = 255, Blue = 0"))
++    if center:
++        inputs.append('Center = Input { SourceOp = "%sPath", Source = "Value", },' % name)
++        extra.append(
++            "\t\t%sPath = XYPath {\n\t\t\tShowKeyPoints = false,\n\t\t\tDrawMode = \"ModifyOnly\",\n\t\t\tInputs = {\n"
++            "\t\t\t\tX = Input { SourceOp = \"%sPathX\", Source = \"Value\", },\n"
++            "\t\t\t\tY = Input { SourceOp = \"%sPathY\", Source = \"Value\", },\n\t\t\t},\n\t\t},\n" % (name, name, name))
++        extra.append(_spline_block(name + "PathX", [(cf(k[0]), float(k[1])) for k in center], linear, "Red = 255, Green = 0, Blue = 0"))
++        extra.append(_spline_block(name + "PathY", [(cf(k[0]), float(k[2])) for k in center], linear, "Red = 0, Green = 255, Blue = 0"))
++    if not inputs:
++        raise ValueError("give at least one of size / center / angle")
++    tool = ("\t\t%s = Transform {\n\t\t\tInputs = {\n\t\t\t\t%s\n"
++            "\t\t\t\tInput = Input { SourceOp = \"%s\", Source = \"%s\", },\n\t\t\t},\n\t\t},\n"
++            % (name, "\n\t\t\t\t".join(inputs), src_op, src_out))
++    # rewire MediaOut1 -> new tool, then insert the new tools just before MediaOut1
++    out = comp_text[:fm.start()] + fm.group(1) + name + fm.group(3) + "Output" + fm.group(5) + comp_text[fm.end():]
++    out = out[:mo.start() + 1] + tool + "".join(extra) + out[mo.start() + 1:]
++    info = {"tool": name, "compRenderRange": [a, b], "clipTimelineFrames": span,
++            "handles": [head_frames, tail_frames], "compFramesPerTimelineFrame": round(scale, 4),
++            "compKeyFrames": sorted({round(cf(k[0]), 2) for k in (size or []) + (angle or []) + (center or [])})}
++    return out, info
+diff -ruN a/src/resolve_mcp_bridge.py b/src/resolve_mcp_bridge.py
+--- a/src/resolve_mcp_bridge.py	2026-12-14 12:18:15.218181183 +0000
++++ b/src/resolve_mcp_bridge.py	2026-12-14 12:18:15.220551138 +0000
+@@ -48,7 +48,21 @@
+ 
+ from mcp.server.fastmcp import FastMCP
+ 
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import motion_tools as _mt  # noqa: E402
++
+ BRIDGE_URL = "http://127.0.0.1:9876"
++TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".resolve_mcp_bridge", "token")
++TOKEN_HEADER = "X-Bridge-Token"
++
++
++def _token() -> str:
++    """Read the token the bridge wrote at startup (re-read each call: it rotates on restart)."""
++    try:
++        with open(TOKEN_FILE, "r") as f:
++            return f.read().strip()
++    except Exception:
++        return ""
+ 
+ CONN_ERROR = (
+     "Cannot reach the CursorBridge inside DaVinci Resolve. "
+@@ -81,7 +95,7 @@
+         qs = "&".join(f"{k}={v}" for k, v in params.items())
+         url = f"{url}?{qs}"
+     try:
+-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
++        req = urllib.request.Request(url, headers={"Accept": "application/json", TOKEN_HEADER: _token()})
+         with urllib.request.urlopen(req, timeout=10) as resp:
+             return json.loads(resp.read().decode("utf-8"))
+     except urllib.error.HTTPError as e:
+@@ -104,7 +118,7 @@
+     try:
+         req = urllib.request.Request(
+             url, data=data,
+-            headers={"Content-Type": "application/json", "Accept": "application/json"},
++            headers={"Content-Type": "application/json", "Accept": "application/json", TOKEN_HEADER: _token()},
+             method="POST",
+         )
+         with urllib.request.urlopen(req, timeout=15) as resp:
+@@ -2523,6 +2537,178 @@
+     return _run_transcription(file_path, model_size, language or None)
+ 
+ 
++
++# ---------------------------------------------------------------------------
++# Motion tools: speed ramps, transitions, keyframes, optical flow (added 2026-12-12)
++# ---------------------------------------------------------------------------
++
++@mcp.tool()
++def build_timeline_fcpxml(
++    clips: List[Dict[str, Any]],
++    output_path: str,
++    timeline_name: str = "Timeline AI",
++    fps: float = 24,
++    width: int = 1920,
++    height: int = 1080,
++    import_now: bool = True,
++) -> Dict[str, Any]:
++    """[FREE + STUDIO] Build a timeline with clip SPEED, smooth SPEED RAMPS and CROSS DISSOLVES
++    (things Resolve's scripting API cannot set) as an FCPXML file, then import it into the open project.
++    Args:
++        clips: timeline-ordered list of dicts:
++            path (str, absolute media path, required), name (str, optional),
++            source_in (sec into the media, default 0),
++            speed (factor: 0.6 = 60 %, 3 = 300 %) with source_duration (sec of media) or duration (sec on timeline),
++            OR speed_ramp [[t_sec_on_timeline, speed], ...] - speed changes linearly between points,
++               last t = clip length on timeline, e.g. [[0,0.6],[1.2,0.6],[2,3.0],[2.6,3.0],[4,0.5]],
++            transition_in (sec of Cross Dissolve from previous clip; needs media handles),
++            transform {"scale": [[t,s],...], "rotation": [[t,deg],...]} optional FCPXML keyframes.
++        output_path: where to write the .fcpxml (absolute path).
++        timeline_name: name of the new timeline.
++        fps, width, height: timeline format.
++        import_now: import into the current project via the bridge.
++    Returns per-clip timing report, warnings, and the import result. After import run
++    set_retime_quality to switch the clips to Optical Flow."""
++    try:
++        xml, report = _mt.build_fcpxml(clips, timeline_name, fps, width, height)
++    except ValueError as e:
++        return {"error": str(e)}
++    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
++    with open(output_path, "w", encoding="utf-8") as f:
++        f.write(xml)
++    out = {"fcpxml": os.path.abspath(output_path), "report": report}
++    if import_now:
++        out["import"] = _post("/mediapool/timeline/import", {
++            "filePath": os.path.abspath(output_path),
++            "importOptions": {"timelineName": timeline_name, "importSourceClips": True},
++        })
++    return out
++
++
++@mcp.tool()
++def set_retime_quality(
++    track_index: int = 1,
++    process: str = "optical_flow",
++    motion_estimation: str = "enhanced_better",
++    clip_indices: List[int] = [],
++    track_type: str = "video",
++) -> Dict[str, Any]:
++    """[FREE + STUDIO] Set Retime Process and Motion Estimation on timeline clips (all clips on the track
++    if clip_indices is empty) - makes slowed-down clips smooth.
++    Args:
++        process: 'optical_flow', 'frame_blend', 'nearest' or 'project'.
++        motion_estimation: 'enhanced_better', 'enhanced_faster', 'standard_better', 'standard_faster',
++                           'project', or 'speed_warp_better' / 'speed_warp_faster' (Studio only)."""
++    return _post("/clips/retime-quality", {
++        "trackType": track_type, "trackIndex": track_index, "clipIndices": clip_indices,
++        "process": process, "motionEstimation": motion_estimation,
++    })
++
++
++@mcp.tool()
++def animate_clip_transform(
++    track_index: int,
++    clip_index: int,
++    size: List[List[float]] = [],
++    center: List[List[float]] = [],
++    angle: List[List[float]] = [],
++    linear: bool = False,
++    track_type: str = "video",
++) -> Dict[str, Any]:
++    """[FREE + STUDIO] Keyframed zoom / pan / rotation on a timeline clip via a Fusion Transform node.
++    Works by exporting the clip's Fusion comp, inserting a keyframed Transform before MediaOut and importing
++    it back (live Fusion-API edits don't render in Resolve 21). Times are seconds from the clip's start on the
++    timeline; keys ease in/out unless linear=True.
++    Args:
++        size:   [[t, scale], ...]   1.0 = 100 %, 1.2 = 120 % (push-in), e.g. [[0,1.0],[4,1.15]]
++        center: [[t, x, y], ...]    0..1 frame coords, 0.5,0.5 = centre (pan), e.g. [[0,0.5,0.5],[4,0.55,0.5]]
++        angle:  [[t, degrees], ...]
++    For a pull-back from a detail use size decreasing, e.g. [[0,1.6],[4,1.0]]."""
++    import tempfile
++    base = {"trackType": track_type, "trackIndex": track_index, "clipIndex": clip_index}
++    clips = _get("/timeline/clips", {"track_type": track_type, "track_index": str(track_index)})
++    try:
++        items = clips["clips"]
++        me = items[clip_index]
++        span = int(me["duration"])
++    except Exception:
++        return {"error": "could not read clip duration", "clips": clips}
++
++    def _is_transition(it):
++        return not it.get("File Path") and "Clip Name" not in it
++    head = tail = 0
++    if clip_index > 0 and _is_transition(items[clip_index - 1]):
++        head = max(0, int(me["start"]) - int(items[clip_index - 1]["start"]))
++    if clip_index + 1 < len(items) and _is_transition(items[clip_index + 1]):
++        tail = max(0, int(items[clip_index + 1]["end"]) - int(me["end"]))
++    comps = _get("/clip/fusion-comps", {"track_type": track_type, "track_index": str(track_index),
++                                         "clip_index": str(clip_index)})
++    count = int(comps.get("fusionCompCount") or 0)
++    if count == 0:
++        r = _post("/clip/fusion/add", base)
++        if r.get("error"):
++            return {"error": "add Fusion comp failed", "detail": r}
++        count = 1
++    tmpdir = tempfile.mkdtemp(prefix="resolve_motion_")
++    src = os.path.join(tmpdir, "current.comp")
++    r = _post("/clip/fusion/export", dict(base, path=src, compIndex=count))
++    if not r.get("success") or not os.path.exists(src):
++        return {"error": "export Fusion comp failed", "detail": r}
++    with open(src, "r", encoding="utf-8") as fh:
++        text = fh.read()
++    try:
++        tl = _get("/timeline")
++        fps = float((tl.get("settings") or {}).get("timelineFrameRate") or 24)
++    except Exception:
++        fps = 24.0
++    try:
++        new_text, info = _mt.inject_transform(text, span, size or None, center or None, angle or None, fps, linear,
++                                                head_frames=head, tail_frames=tail)
++    except ValueError as e:
++        return {"error": str(e)}
++    dst = os.path.join(tmpdir, "animated.comp")
++    with open(dst, "w", encoding="utf-8") as fh:
++        fh.write(new_text)
++    r = _post("/clip/fusion/import", dict(base, path=dst))
++    after = _get("/clip/fusion-comps", {"track_type": track_type, "track_index": str(track_index),
++                                         "clip_index": str(clip_index)})
++    return {"success": bool(r.get("success")), "import": r, "info": info, "fusionComps": after, "compFile": dst}
++
++
++@mcp.tool()
++def write_fusion_transform_comp(
++    output_path: str,
++    duration_sec: float,
++    fps: float = 24,
++    size: List[List[float]] = [],
++    center: List[List[float]] = [],
++    angle: List[List[float]] = [],
++    linear: bool = False,
++    import_to_track_index: int = 0,
++    import_to_clip_index: int = 0,
++) -> Dict[str, Any]:
++    """[FREE + STUDIO] Fallback for animate_clip_transform: write a .comp file
++    (MediaIn -> keyframed Transform -> MediaOut) and optionally import it onto a timeline clip.
++    Same key format as animate_clip_transform (seconds). import_to_track_index=0 means don't import."""
++    f = lambda t: int(round(float(t) * fps))  # noqa: E731
++    text = _mt.build_fusion_transform_comp(
++        int(round(duration_sec * fps)),
++        size=[(f(k[0]), k[1]) for k in size] or None,
++        center=[(f(k[0]), k[1], k[2]) for k in center] or None,
++        angle=[(f(k[0]), k[1]) for k in angle] or None,
++        linear=linear,
++    )
++    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
++    with open(output_path, "w", encoding="utf-8") as fh:
++        fh.write(text)
++    out = {"comp": os.path.abspath(output_path)}
++    if import_to_track_index:
++        out["import"] = _post("/clip/fusion/import", {
++            "trackType": "video", "trackIndex": import_to_track_index,
++            "clipIndex": import_to_clip_index, "path": os.path.abspath(output_path),
++        })
++    return out
++
+ # ---------------------------------------------------------------------------
+ if __name__ == "__main__":
+     logger.info("Starting DaVinci Resolve MCP Bridge Server (read + write + AI tools)")
