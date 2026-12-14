@@ -40,6 +40,10 @@ Works with Claude Code and other agents that read skills. On claude.ai, download
 
 `real-estate-kinetic-captions` ships Python scripts (transcription, person cutout, composition builder). It needs Node.js 22+, FFmpeg, Python 3.9+ and `pip install faster-whisper "rembg[cpu]" opencv-python numpy pillow`; see its `SKILL.md`.
 
+## Guides
+
+- [How to make a property promo video from listing photos](guides/property-promo-video.md): the full process behind our French chalet demo, from listing frames and satellite scouting to director-style prompts, generation, upscaling and the edit.
+
 ## DaVinci Resolve MCP
 
 [`davinci-resolve-mcp/`](davinci-resolve-mcp/) lets Claude drive DaVinci Resolve, Free version included: timelines, clips, markers, color, Fusion, rendering and local AI. It is a patched copy of hiteshK03/davinci-resolve-mcp with a locked-down bridge (secret token, no browser access) and motion tools (speed ramps, Optical Flow, Fusion keyframes, dissolves). Setup for macOS, Windows and Linux plus troubleshooting are in its [README](davinci-resolve-mcp/README.md).
