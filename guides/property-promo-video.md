@@ -4,6 +4,8 @@ This is the process behind our "French chalet" demo: a ~47-second, 16:9 reel for
 
 Nothing was shot. Stills came from the listing, missing angles were generated, every scene was animated with a first/last-frame video model, and the edit was assembled with ffmpeg.
 
+The whole process is packaged as the skill [`property-promo-pipeline`](../skills/property-promo-pipeline/SKILL.md) (character sheets and the montage script included).
+
 ## Tools
 
 | Step | Tool | Cost |
@@ -92,7 +94,7 @@ Rules that came out of five rounds of feedback on this video:
 - Music under everything, ducked while she talks. Use a licensed track for anything you send out.
 - Fade to black after the offer.
 
-Claude did this edit in its cloud sandbox with ffmpeg from an edit list (clip, in, out, speed, blur), so each revision ("drone too long", "less speed-up on the walk-in") was a one-line change and a re-render. The same timeline can be built in DaVinci Resolve with the MCP bridge (`build_timeline_fcpxml` for speed ramps and dissolves).
+Claude did this edit in its cloud sandbox with ffmpeg from an edit list ([`montage.py`](../skills/property-promo-pipeline/scripts/montage.py)) (clip, in, out, speed, blur), so each revision ("drone too long", "less speed-up on the walk-in") was a one-line change and a re-render. The same timeline can be built in DaVinci Resolve with the MCP bridge (`build_timeline_fcpxml` for speed ramps and dissolves).
 
 Titles come last, in HyperFrames: big semi-transparent glass words in the dress colour flying behind and in front of her, word-timed captions, and the "DM ISLAND" end card.
 
